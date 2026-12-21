@@ -13,12 +13,575 @@ import uuid
 import os
 import hashlib
 import time
+import re
+import base64
+import random
+import string
+import threading
+import urllib.parse
+import mimetypes
+from concurrent.futures import ThreadPoolExecutor
 import db
+
+GROK_RR_LOCK = threading.Lock()
+GROK_RR_INDEX = 0
+MUSE_10S_RR_INDEX = 0
+AIMU_DOWN_UNTIL = 0.0
+AIMU_COOLDOWN_SEC = 120  # Khi Aimu.site lỗi 5xx/502/timeout -> tự chuyển thẳng sang SangTao.ai trong 2 phút rồi thử lại
+MUSE_RETRY_LOCK = threading.Lock()
+MUSE_RETRY_CACHE = {}       # {aimu_job_id: {muse_prompt, duration, aspect_ratio, image_urls, created_at}}
+MUSE_FAILOVER_IN_FLIGHT = set()
+MUSE_FAILOVER_DONE = set()
+GIFT_LOCK = threading.Lock()
 
 PORT = int(os.environ.get("PORT", 8080))
 API_BASE = "https://klinggiare.com"
 API_KEY = os.environ.get("KLING_API_KEY", "kling_sk_6bV7-Nvtk9GruKUDL-uMl0OfUXQEldZt_3lQF0MyLhE")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "Theanh2025@")
+
+# Cấu hình Muse Video (Chạy song song SangTao.ai API v2 + Aimu.site API v1)
+SANGTAO_API_BASE = "https://api.sangtao.ai/v2"
+AIMU_API_BASE = "https://api.aimu.site/v1"
+MUSE_MIN_DURATION = 6
+MUSE_MAX_DURATION = 30
+MUSE_PRICE_PER_SEC = 60      # Giá Web CTV (+50%): 60đ/giây -> 6s=360đ, 10s=600đ, 15s=900đ, 20s=1.200đ, 25s=1.500đ, 30s=1.800đ
+MUSE_CREDIT_PER_SEC = 0.4    # 0.4 credit/giây -> 6s=2.4cr, 10s=4cr, 20s=8cr, 30s=12cr
+MUSE_MIN_KEY_CREDITS = 2.4   # Dưới 2.4 credits không tạo được video 6s nào nữa -> chuyển sang trạng thái Lỗi/Hết (không tự xoá mất)
+MUSE_PRICE_MAP = {d: d * MUSE_PRICE_PER_SEC for d in range(MUSE_MIN_DURATION, MUSE_MAX_DURATION + 1)}
+MUSE_CREDIT_MAP = {d: round(d * MUSE_CREDIT_PER_SEC, 1) for d in range(MUSE_MIN_DURATION, MUSE_MAX_DURATION + 1)}
+
+GROK_TV_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+class SangTaoMuseClient:
+    """Client đồng bộ gọi SangTao.ai API v2 (https://api.sangtao.ai/v2) — Muse Video."""
+
+    def __init__(self, api_key):
+        self.api_key = (api_key or "").strip()
+
+    def _headers(self, json_body=False):
+        h = {
+            "X-Api-Key": self.api_key,
+            "Accept": "application/json",
+            "User-Agent": GROK_TV_UA,
+        }
+        if json_body:
+            h["Content-Type"] = "application/json"
+        return h
+
+    def _request(self, method, path, payload=None, timeout=35):
+        url = f"{SANGTAO_API_BASE}{path}"
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=body, headers=self._headers(json_body=(payload is not None)), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = resp.status
+                text = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            status = e.code
+            text = e.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            raise RuntimeError(f"Lỗi kết nối SangTao.ai: {e}")
+
+        try:
+            data = json.loads(text)
+        except Exception:
+            if status >= 400:
+                raise RuntimeError(f"SangTao HTTP {status}: {text[:240]}")
+            raise RuntimeError(f"SangTao trả về dữ liệu không hợp lệ: {text[:200]}")
+
+        if status >= 400 or data.get("success") is False:
+            err_code = data.get("errorCode") or ""
+            err_msg = data.get("error") or data.get("message") or text[:240]
+            if err_code:
+                raise RuntimeError(f"SangTao HTTP {status} ({err_code}): {err_msg}")
+            raise RuntimeError(f"SangTao HTTP {status}: {err_msg}")
+        return data.get("data") if isinstance(data.get("data"), dict) else data
+
+    def get_balance_detail(self):
+        d = self._request("GET", "/account/balance", timeout=20)
+        if not isinstance(d, dict) or d.get("availableCredit") is None:
+            raise RuntimeError(f"SangTao không trả về availableCredit: {str(d)[:160]}")
+        avail = float(d.get("availableCredit"))
+        locked_raw = d.get("lockedCredit")
+        locked = float(locked_raw) if locked_raw is not None else 0.0
+        return avail, locked
+
+    def get_balance(self):
+        avail, _ = self.get_balance_detail()
+        return avail
+
+    def upload_reference_image(self, filename, mime_type, file_bytes):
+        if len(file_bytes) > 25 * 1024 * 1024:
+            raise RuntimeError("Ảnh vượt quá 25MB")
+        mime = (mime_type or "").lower().strip()
+        if mime not in ("image/png", "image/jpeg", "image/webp"):
+            mime = "image/jpeg"
+        pdata = self._request("POST", "/images/presign", {"fileName": filename or "image.jpg", "contentType": mime}, timeout=30)
+        upload_url = pdata.get("uploadUrl")
+        method = str(pdata.get("method") or "PUT").upper()
+        put_headers = dict(pdata.get("headers") or {"Content-Type": mime})
+        put_headers.setdefault("User-Agent", GROK_TV_UA)
+        public_url = pdata.get("url")
+        if not upload_url or not public_url:
+            raise RuntimeError(f"Presign không trả về uploadUrl/url: {pdata}")
+        req2 = urllib.request.Request(upload_url, data=file_bytes, headers=put_headers, method=method)
+        try:
+            with urllib.request.urlopen(req2, timeout=90) as r2:
+                _ = r2.read()
+        except urllib.error.HTTPError as e:
+            err_t = e.read().decode("utf-8", errors="replace")[:200]
+            raise RuntimeError(f"Upload ảnh thất bại (HTTP {e.code}): {err_t}")
+        return str(public_url)
+
+    def generate_muse_video(self, prompt, duration=10, aspect_ratio="9:16", reference_images=None):
+        dur = max(4, min(30, int(duration)))
+        payload = {
+            "model": "muse-video",
+            "prompt": prompt,
+            "aspectRatio": str(aspect_ratio),
+            "duration": dur,
+            "resolution": "720p",
+            "server": "standard",
+        }
+        if reference_images:
+            payload["referenceImages"] = reference_images[:20]
+        return self._request("POST", "/videos/generations", payload, timeout=45)
+
+    def get_video_job(self, job_id):
+        return self._request("GET", f"/videos/generations/{urllib.parse.quote(str(job_id), safe='')}", timeout=25)
+
+
+class AimuMuseClient:
+    """Client đồng bộ gọi Aimu.site API v1 (https://api.aimu.site/v1) — Muse Video (OpenAI-compatible)."""
+
+    def __init__(self, api_key):
+        self.api_key = (api_key or "").strip()
+        self.balance_unit = "credits"
+
+    def _headers(self, json_body=False):
+        h = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Accept": "application/json",
+            "User-Agent": GROK_TV_UA,
+        }
+        if json_body:
+            h["Content-Type"] = "application/json"
+        return h
+
+    def _request(self, method, path, payload=None, timeout=35):
+        url = f"{AIMU_API_BASE}{path}"
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=body, headers=self._headers(json_body=(payload is not None)), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = resp.status
+                text = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            status = e.code
+            text = e.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            raise RuntimeError(f"Lỗi kết nối Aimu.site: {e}")
+
+        try:
+            data = json.loads(text)
+        except Exception:
+            if status >= 400:
+                raise RuntimeError(f"Aimu HTTP {status}: {text[:240]}")
+            raise RuntimeError(f"Aimu trả về dữ liệu không hợp lệ: {text[:200]}")
+
+        if status >= 400 or (isinstance(data, dict) and data.get("success") is False):
+            err_obj = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err_obj, dict):
+                err_msg = err_obj.get("message") or err_obj.get("code") or text[:240]
+            else:
+                err_msg = (data.get("error") or data.get("message")) if isinstance(data, dict) else text[:240]
+            raise RuntimeError(f"Aimu HTTP {status}: {err_msg}")
+        return data
+
+    def get_balance_detail(self):
+        d = self._request("GET", "/me", timeout=20)
+        if not isinstance(d, dict):
+            raise RuntimeError(f"Aimu /me trả về không hợp lệ: {str(d)[:160]}")
+        # Tìm số dư sâu tới 3 cấp giống CIN AI TOOL (credits / đ / tokens / quota)
+        scopes = []
+        stack = [(d, 0)]
+        while stack:
+            cur, depth = stack.pop(0)
+            scopes.append(cur)
+            if depth >= 3:
+                continue
+            for sub_k in ("data", "key", "api_key", "user", "account", "credits", "balance", "wallet"):
+                v = cur.get(sub_k)
+                if isinstance(v, dict):
+                    stack.append((v, depth + 1))
+
+        candidates = (
+            ("availableCredit", "credits"),
+            ("credits_available", "credits"),
+            ("credits_balance", "credits"),
+            ("credit_balance", "credits"),
+            ("balance_credits", "credits"),
+            ("balance_vnd", "đ"),
+            ("wallet_vnd", "đ"),
+            ("remaining_vnd", "đ"),
+            ("tokens_remaining", "tokens"),
+            ("remaining_tokens", "tokens"),
+            ("token_balance", "tokens"),
+            ("quota_remaining", "quota"),
+            ("remaining", "credits"),
+            ("credits", "credits"),
+            ("balance", "credits"),
+            ("quota", "quota"),
+        )
+        avail = None
+        for sc in scopes:
+            for field, unit in candidates:
+                val = sc.get(field)
+                if val is None or isinstance(val, (bool, dict, list)):
+                    continue
+                try:
+                    avail = float(val)
+                    self.balance_unit = unit
+                    break
+                except Exception:
+                    continue
+            if avail is not None:
+                break
+        if avail is None:
+            raise RuntimeError(f"Aimu /me không có trường số dư: {str(d)[:180]}")
+
+        locked = 0.0
+        for sc in scopes:
+            for lk in ("lockedCredit", "locked_credit", "locked_balance", "locked"):
+                val = sc.get(lk)
+                if val is None or isinstance(val, (bool, dict, list)):
+                    continue
+                try:
+                    locked = float(val)
+                    break
+                except Exception:
+                    continue
+        return avail, locked
+
+    def get_balance(self):
+        avail, _ = self.get_balance_detail()
+        return avail
+
+    def upload_reference_image(self, filename, mime_type, file_bytes):
+        # api.aimu.site/v1 không có presign riêng — trả data URI base64 hoặc để /api/muse/upload-image ưu tiên SangTao/public host
+        raise RuntimeError("Aimu không hỗ trợ presign upload")
+
+    def generate_muse_video(self, prompt, duration=10, aspect_ratio="9:16", reference_images=None):
+        dur = max(4, min(30, int(duration)))
+        payload = {
+            "model": "muse-video",
+            "prompt": prompt,
+            "duration": dur,
+            "resolution": "720p",
+        }
+        if aspect_ratio and str(aspect_ratio).lower() != "auto":
+            payload["aspect_ratio"] = str(aspect_ratio)
+        if reference_images:
+            payload["reference_images"] = reference_images[:10]
+            payload["image"] = reference_images[0]
+        raw = self._request("POST", "/videos/generations", payload, timeout=60)
+        inner = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw
+        tid = ""
+        if isinstance(inner, dict):
+            tid = str(inner.get("jobId") or inner.get("job_id") or inner.get("taskId") or inner.get("task_id") or inner.get("id") or "").strip()
+        if not tid and isinstance(raw, dict):
+            tid = str(raw.get("jobId") or raw.get("job_id") or raw.get("taskId") or raw.get("task_id") or raw.get("id") or "").strip()
+        return {"jobId": tid, "raw": raw}
+
+    @staticmethod
+    def _extract_video_url(obj):
+        if not isinstance(obj, dict):
+            return ""
+        for k in ("media_url", "resultUrl", "result_url", "video_url", "videoUrl", "output_url", "outputUrl", "url", "download_url"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.startswith(("http://", "https://")):
+                return v.strip()
+        for list_k in ("outputs", "data", "videos", "results"):
+            arr = obj.get(list_k)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, str) and item.startswith(("http://", "https://")):
+                        return item.strip()
+                    if isinstance(item, dict):
+                        u = AimuMuseClient._extract_video_url(item)
+                        if u:
+                            return u
+            elif isinstance(arr, dict):
+                u = AimuMuseClient._extract_video_url(arr)
+                if u:
+                    return u
+        for sub_k in ("result", "output", "video", "task"):
+            sub = obj.get(sub_k)
+            if isinstance(sub, str) and sub.startswith(("http://", "https://")):
+                return sub.strip()
+            if isinstance(sub, dict):
+                u = AimuMuseClient._extract_video_url(sub)
+                if u:
+                    return u
+        return ""
+
+    def get_video_job(self, job_id):
+        raw = self._request("GET", f"/videos/{urllib.parse.quote(str(job_id), safe='')}", timeout=40)
+        inner = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw
+        raw_st = ""
+        if isinstance(inner, dict):
+            raw_st = str(inner.get("status") or inner.get("state") or "").lower()
+        if not raw_st and isinstance(raw, dict):
+            raw_st = str(raw.get("status") or raw.get("state") or "").lower()
+        if raw_st in ("complete", "completed", "succeeded", "success", "done", "finished"):
+            norm_st = "complete"
+        elif raw_st in ("error", "failed", "canceled", "cancelled"):
+            norm_st = "failed"
+        else:
+            norm_st = "processing"
+        vurl = self._extract_video_url(raw) or self._extract_video_url(inner)
+        if vurl and norm_st == "processing" and raw_st == "":
+            norm_st = "complete"
+        err_msg = ""
+        for src in (inner, raw):
+            if isinstance(src, dict) and (src.get("error") or src.get("message")):
+                em = src.get("error") or src.get("message")
+                err_msg = em.get("message") if isinstance(em, dict) else str(em)
+                break
+        return {"status": norm_st, "resultUrl": vurl, "error": str(err_msg or "")}
+
+
+def is_aimu_key(api_key):
+    return (api_key or "").strip().startswith("sk-rs-")
+
+
+def get_muse_client(api_key):
+    return AimuMuseClient(api_key) if is_aimu_key(api_key) else SangTaoMuseClient(api_key)
+
+
+def get_muse_provider_name(api_key):
+    return "Aimu.site" if is_aimu_key(api_key) else "SangTao.ai"
+
+
+def format_muse_balance(val, unit="credits"):
+    if unit == "đ":
+        return f"{int(round(val)):,} đ".replace(",", ".")
+    if unit == "tokens":
+        if val >= 1_000_000:
+            return f"{val / 1_000_000:.1f}M tokens"
+        if val >= 1_000:
+            return f"{val / 1_000:.1f}K tokens"
+        return f"{int(val)} tokens"
+    if unit == "quota":
+        return f"{int(round(val)):,} quota".replace(",", ".")
+    txt = str(int(val)) if float(val).is_integer() else f"{val:.1f}"
+    return f"{txt} credits"
+
+
+def save_muse_retry_ctx(job_id, muse_prompt, duration, aspect_ratio, image_urls):
+    """Lưu tạm thông số gốc (gồm cả ảnh tham chiếu) để tự động chuyển sang SangTao.ai nếu job Aimu bị Timeout/lỗi."""
+    now = time.time()
+    with MUSE_RETRY_LOCK:
+        stale = [k for k, v in MUSE_RETRY_CACHE.items() if now - v.get("created_at", 0) > 3600]
+        for k in stale:
+            MUSE_RETRY_CACHE.pop(k, None)
+        if len(MUSE_FAILOVER_DONE) > 2000:
+            MUSE_FAILOVER_DONE.clear()
+        MUSE_RETRY_CACHE[str(job_id)] = {
+            "muse_prompt": muse_prompt,
+            "duration": int(duration),
+            "aspect_ratio": str(aspect_ratio),
+            "image_urls": list(image_urls or []),
+            "created_at": now,
+        }
+
+
+def is_aimu_failover_error(err_msg):
+    low = str(err_msg or "").lower()
+    return any(w in low for w in (
+        "media subscribe timed out",
+        "subscribe timed out",
+        "timed out",
+        "timeout",
+        "wss error",
+        "no video resource",
+        "giới hạn tạo video",
+        "upstream_error",
+        "generation_failed",
+        "bad gateway",
+        "502",
+        "503",
+        "504",
+    ))
+
+
+def try_failover_aimu_job_to_sangtao(old_job_id, old_used_key, err_msg):
+    """Khi job Aimu.site lỗi Timeout/upstream -> tự động chạy lại chính xác ảnh + prompt đó trên SangTao.ai, trả new_job_id nếu thành công."""
+    old_job_id = str(old_job_id or "").strip()
+    if not old_job_id or not is_aimu_key(old_used_key) or not is_aimu_failover_error(err_msg):
+        return None
+    with MUSE_RETRY_LOCK:
+        if old_job_id in MUSE_FAILOVER_DONE or old_job_id in MUSE_FAILOVER_IN_FLIGHT:
+            return None
+        ctx = MUSE_RETRY_CACHE.get(old_job_id)
+        if not ctx:
+            return None
+        MUSE_FAILOVER_IN_FLIGHT.add(old_job_id)
+
+    try:
+        dur = max(MUSE_MIN_DURATION, min(MUSE_MAX_DURATION, int(ctx["duration"])))
+        min_credits = round(dur * MUSE_CREDIT_PER_SEC, 1)
+        paid_st = [k for k in db.get_active_grok_keys() if not is_aimu_key(k.get("api_key"))]
+        free_st = [k for k in db.get_active_muse_10s_keys() if not is_aimu_key(k.get("api_key"))]
+        st_cands = (free_st + paid_st) if dur <= 10 else paid_st
+        if not st_cands:
+            return None
+
+        for k in st_cands:
+            k_status = k.get("status") or "active"
+            try:
+                cli = SangTaoMuseClient(k["api_key"])
+                bal, _locked = cli.get_balance_detail()
+                if bal < min_credits:
+                    continue
+                gen_res = cli.generate_muse_video(
+                    prompt=ctx["muse_prompt"],
+                    duration=dur,
+                    aspect_ratio=ctx["aspect_ratio"],
+                    reference_images=ctx["image_urls"] if ctx["image_urls"] else None,
+                )
+                new_job_id = str(gen_res.get("jobId") or gen_res.get("job_id") or "").strip()
+                if not new_job_id:
+                    continue
+                est_left = max(0.0, round(bal - min_credits, 1))
+                db.mark_grok_key_status(k["id"], k_status, f"[SangTao.ai] Còn ~{format_muse_balance(est_left, 'credits')}")
+                db.replace_muse_video_job(old_job_id, new_job_id, k["api_key"])
+                with MUSE_RETRY_LOCK:
+                    MUSE_FAILOVER_DONE.add(old_job_id)
+                    MUSE_FAILOVER_DONE.add(new_job_id)
+                    MUSE_RETRY_CACHE.pop(old_job_id, None)
+                print(f"[MUSE-FAILOVER] Aimu {old_job_id} ({str(err_msg)[:60]}) -> SangTao {new_job_id} (key #{k['id']}, {dur}s)")
+                return new_job_id
+            except Exception as st_err:
+                print(f"[MUSE-FAILOVER] SangTao key #{k['id']} failed: {str(st_err)[:160]}")
+                continue
+        return None
+    finally:
+        with MUSE_RETRY_LOCK:
+            MUSE_FAILOVER_IN_FLIGHT.discard(old_job_id)
+
+
+GROK_USER_AGENT = GROK_TV_UA
+
+
+def is_sangtao_key_dead_error(err_str):
+    """Chỉ trả True khi API Key SangTao.ai CHẮC CHẮN sai hoặc bị thu hồi (HTTP 401). Không xoá key khi gặp lỗi mạng/403/429/5xx tạm thời."""
+    low = str(err_str or "").lower()
+    return any(w in low for w in ("http 401", "unauthorized", "invalid api key", "invalid_api_key", "api key not found"))
+
+
+def sanitize_customer_error(msg, fallback="Hệ thống AI đang bận hoặc bảo trì tạm thời. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"):
+    """Ẩn tuyệt đối tên nhà cung cấp, URL API, thông tin key/credit nội bộ trước khi trả lỗi về cho khách hàng."""
+    s = str(msg or "").strip()
+    if not s:
+        return fallback
+    low = s.lower()
+    leak_words = (
+        "aimu", "sangtao", "klinggiare", "cinai",
+        "stai_", "sk-rs-", "kling_sk_", "api_key", "api key",
+        "key kế tiếp", "tạm ngưng", "kho api", "hết key", "mã tác vụ từ",
+        "credit", "availablecredit", "token", "quota", "estimate_cost",
+        "http 4", "http 5", "https://", "http://", "/v1/", "/v2/", "retry-after",
+        "agent_queue_full", "unauthorized", "forbidden", "traceback",
+    )
+    if any(w in low for w in leak_words):
+        return fallback
+    return s
+
+
+def auto_hide_grok_if_empty():
+    """Tự động ẩn tab Muse Video (và chuyển tab mặc định về Ảnh Sang Video nếu đang chọn Muse) khi cả 2 kho (Trả phí & Miễn phí 10s) đều hết sạch key."""
+    try:
+        if not db.get_active_grok_keys() and not db.get_active_muse_10s_keys():
+            cfg = db.get_site_config()
+            if cfg.get("showMuse", True):
+                new_tab = "image" if cfg.get("defaultTab") == "muse" else cfg.get("defaultTab", "image")
+                db.save_site_config(default_tab=new_tab, show_muse=False)
+                return True
+    except Exception as e:
+        print("[MUSE] auto_hide_grok_if_empty error:", e)
+    return False
+
+
+def upload_image_to_public_host(filename, content_type, file_bytes):
+    safe_name = re.sub(r'["\r\n]', "_", filename or "image.jpg")
+    ct = content_type or mimetypes.guess_type(safe_name)[0] or "image/jpeg"
+    # 1. Litterbox (72h direct URL)
+    try:
+        boundary = f"----XenoGrokBoundary{uuid.uuid4().hex}"
+        body = b"".join([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="reqtype"\r\n\r\nfileupload\r\n'.encode("utf-8"),
+            f'--{boundary}\r\nContent-Disposition: form-data; name="time"\r\n\r\n72h\r\n'.encode("utf-8"),
+            f'--{boundary}\r\nContent-Disposition: form-data; name="fileToUpload"; filename="{safe_name}"\r\nContent-Type: {ct}\r\n\r\n'.encode("utf-8"),
+            file_bytes,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ])
+        req = urllib.request.Request(
+            "https://litterbox.catbox.moe/resources/internals/api.php",
+            data=body,
+            headers={"User-Agent": GROK_USER_AGENT, "Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(body))},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            url = resp.read().decode("utf-8", errors="replace").strip()
+            if resp.status == 200 and url.startswith(("http://", "https://")):
+                return True, url
+    except Exception:
+        pass
+    # 2. Uguu.se fallback
+    try:
+        boundary = f"----XenoGrokBoundary{uuid.uuid4().hex}"
+        body = b"".join([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="files[]"; filename="{safe_name}"\r\nContent-Type: {ct}\r\n\r\n'.encode("utf-8"),
+            file_bytes,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ])
+        req = urllib.request.Request(
+            "https://uguu.se/upload",
+            data=body,
+            headers={"User-Agent": GROK_USER_AGENT, "Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(body))},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            files = data.get("files") or []
+            if files and files[0].get("url"):
+                return True, files[0]["url"]
+    except Exception:
+        pass
+    # 3. Tmpfiles fallback
+    try:
+        boundary = f"----XenoGrokBoundary{uuid.uuid4().hex}"
+        body = b"".join([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe_name}"\r\nContent-Type: {ct}\r\n\r\n'.encode("utf-8"),
+            file_bytes,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ])
+        req = urllib.request.Request(
+            "https://tmpfiles.org/api/v1/upload",
+            data=body,
+            headers={"User-Agent": GROK_USER_AGENT, "Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(body))},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            raw_url = (data.get("data") or {}).get("url") or ""
+            if raw_url:
+                return True, raw_url.replace("http://", "https://").replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
+    except Exception as e:
+        return False, str(e)
+    return False, "Không thể tải ảnh lên máy chủ trung gian"
 
 # Token tĩnh cho Admin - đảm bảo không bị logout khi khởi động lại server
 ADMIN_STATIC_TOKEN = "xenoecom_adm_" + hashlib.sha256(("xenoecom_admin_salt_" + ADMIN_PASSWORD).encode("utf-8")).hexdigest()[:24]
@@ -28,6 +591,7 @@ def hash_password(password):
     return hashlib.sha256(("xenoecom_salt_" + password).encode("utf-8")).hexdigest()
 
 def get_customer_price(model, duration_seconds, is_motion):
+    # Giá Web CTV (+50% so với web chính)
     if is_motion:
         return 900
     if model == "4.0":
@@ -142,6 +706,18 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as e:
                 self.send_json(500, {"success": False, "error": str(e)})
             return
+
+        # API ADMIN: Báo cáo doanh thu / chi phí API / lời lỗ theo ngày (chốt sau 00:00 giờ VN)
+        if path == "/api/admin/daily-report":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            try:
+                report = db.get_admin_daily_report()
+                self.send_json(200, {"success": True, **report})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
         
         # API: Lấy thông tin tài khoản hiện tại
         if path == "/api/auth/me":
@@ -152,54 +728,153 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json(200, {"success": True, "user": user})
             return
 
-        # API: Lấy lịch sử video của khách (Tự động đồng bộ trạng thái các video đang render từ Klinggiare)
+        # API PUBLIC: Lấy cấu hình giao diện Web (Tab mặc định & Bật/Tắt Grok Video)
+        if path == "/api/site-config":
+            auto_hide_grok_if_empty()
+            cfg = db.get_site_config()
+            self.send_json(200, {"success": True, **cfg})
+            return
+
+        # API ADMIN: Lấy danh sách Mã Gift Code (/api/admin/gift-codes)
+        if path == "/api/admin/gift-codes":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            self.send_json(200, {"success": True, "gifts": db.list_gift_codes()})
+            return
+
+        # API ADMIN: Lấy danh sách & thống kê Kho Key Grok (/api/admin/grok-keys)
+        if path == "/api/admin/grok-keys":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            summary = db.get_grok_keys_summary()
+            self.send_json(200, {"success": True, **summary})
+            return
+
+        # API MUSE: Kiểm tra trạng thái job Muse Video (/api/muse/job/<job_id>)
+        if path.startswith("/api/muse/job/"):
+            job_id = path.replace("/api/muse/job/", "").strip()
+            rec = db.get_grok_video_by_call_id(job_id)
+            if not rec:
+                self.send_json(404, {"success": False, "error": "Không tìm thấy lệnh Muse Video"})
+                return
+            if rec.get("status") == "success" and rec.get("video_url"):
+                self.send_json(200, {"success": True, "status": "success", "videoUrl": rec["video_url"]})
+                return
+            if rec.get("status") == "failed":
+                self.send_json(200, {"success": True, "status": "failed", "error": "Tạo video thất bại (Đã hoàn tiền)"})
+                return
+
+            used_key = rec.get("used_key") or ""
+            try:
+                cli = get_muse_client(used_key)
+                st_res = cli.get_video_job(job_id)
+                st = str(st_res.get("status") or "processing").lower()
+                vurl = str(st_res.get("resultUrl") or "").strip()
+                if st == "complete" and vurl:
+                    db.update_grok_video_url(job_id, vurl)
+                    self.send_json(200, {"success": True, "status": "success", "videoUrl": vurl})
+                    return
+                if st in ("error", "failed", "canceled", "cancelled"):
+                    raw_err = str(st_res.get("error") or st_res.get("failureKind") or "")
+                    if rec.get("status") == "processing":
+                        new_jid = try_failover_aimu_job_to_sangtao(job_id, used_key, raw_err)
+                        if new_jid:
+                            self.send_json(200, {"success": True, "status": "processing", "newJobId": new_jid})
+                            return
+                        db.update_grok_video_failed(job_id)
+                        if rec.get("user_id") and rec.get("cost"):
+                            db.adjust_user_balance(rec["user_id"], int(rec["cost"]))
+                    err_msg = sanitize_customer_error(
+                        raw_err,
+                        fallback="Tạo video không thành công (Đã hoàn tiền)",
+                    )
+                    self.send_json(200, {"success": True, "status": "failed", "error": err_msg})
+                    return
+                self.send_json(200, {"success": True, "status": st or "processing"})
+            except Exception:
+                self.send_json(200, {"success": True, "status": "processing"})
+            return
+
+        # API: Lấy lịch sử video của khách (Tự động đồng bộ trạng thái các video đang render từ Klinggiare & Muse 2)
         if path == "/api/user/videos":
             user = self.get_authenticated_user()
             if not user:
                 self.send_json(401, {"success": False, "error": "Chưa đăng nhập"})
                 return
             videos = db.get_user_videos(user["id"], limit=30)
-            # Kiểm tra và cập nhật tối đa 5 video đang ở trạng thái processing gần nhất
+            # Kiểm tra và cập nhật tối đa 15 video đang ở trạng thái processing gần nhất
             checked = 0
             for v in videos:
-                if v.get("status") == "processing" and v.get("jobId") and checked < 5:
-                    checked += 1
-                    jid = v["jobId"]
-                    try:
-                        jreq = urllib.request.Request(
-                            f"{API_BASE}/api/v1/ext/jobs/{jid}",
-                            headers={"Authorization": f"Bearer {API_KEY}", "User-Agent": "Mozilla/5.0"}
-                        )
-                        with urllib.request.urlopen(jreq, timeout=6) as jres:
-                            jdata = json.loads(jres.read().decode("utf-8"))
-                        jst = jdata.get("status")
-                        if jst == "success":
-                            vurl = None
-                            try:
-                                vreq = urllib.request.Request(
-                                    f"{API_BASE}/api/v1/ext/jobs/{jid}/video-url",
-                                    headers={"Authorization": f"Bearer {API_KEY}", "User-Agent": "Mozilla/5.0"}
-                                )
-                                with urllib.request.urlopen(vreq, timeout=6) as vres:
-                                    vurl = json.loads(vres.read().decode("utf-8")).get("url")
-                            except Exception:
-                                vurl = jdata.get("providerVideoUrl") or jdata.get("providerCdnUrl")
-                            if vurl:
-                                db.update_video_url(jid, vurl)
+                if v.get("status") == "processing" and checked < 15:
+                    if v.get("provider") == "muse" and v.get("externalId"):
+                        checked += 1
+                        jid = v["externalId"]
+                        ukey = v.get("usedKey") or ""
+                        try:
+                            cli = get_muse_client(ukey)
+                            st_res = cli.get_video_job(jid)
+                            st = str(st_res.get("status") or "").lower()
+                            vurl = str(st_res.get("resultUrl") or "").strip()
+                            if st == "complete" and vurl:
+                                db.update_grok_video_url(jid, vurl)
                                 v["videoUrl"] = vurl
                                 v["status"] = "success"
-                        elif jst in ("failed", "canceled"):
-                            db.update_video_failed(jid)
-                            v["status"] = "failed"
-                            if v.get("cost"):
-                                db.adjust_user_balance(user["id"], int(v["cost"]))
-                    except Exception:
-                        pass
+                            elif st in ("error", "failed", "canceled", "cancelled"):
+                                raw_err = str(st_res.get("error") or st_res.get("failureKind") or "")
+                                new_jid = try_failover_aimu_job_to_sangtao(jid, ukey, raw_err)
+                                if new_jid:
+                                    v["externalId"] = new_jid
+                                    v["status"] = "processing"
+                                else:
+                                    db.update_grok_video_failed(jid)
+                                    if v.get("cost"):
+                                        db.adjust_user_balance(user["id"], int(v["cost"]))
+                                    v["status"] = "failed"
+                        except Exception:
+                            pass
+                    elif v.get("jobId"):
+                        checked += 1
+                        jid = v["jobId"]
+                        try:
+                            jreq = urllib.request.Request(
+                                f"{API_BASE}/api/v1/ext/jobs/{jid}",
+                                headers={"Authorization": f"Bearer {API_KEY}", "User-Agent": "Mozilla/5.0"}
+                            )
+                            with urllib.request.urlopen(jreq, timeout=6) as jres:
+                                jdata = json.loads(jres.read().decode("utf-8"))
+                            jst = jdata.get("status")
+                            if jst == "success":
+                                vurl = None
+                                try:
+                                    vreq = urllib.request.Request(
+                                        f"{API_BASE}/api/v1/ext/jobs/{jid}/video-url",
+                                        headers={"Authorization": f"Bearer {API_KEY}", "User-Agent": "Mozilla/5.0"}
+                                    )
+                                    with urllib.request.urlopen(vreq, timeout=6) as vres:
+                                        vurl = json.loads(vres.read().decode("utf-8")).get("url")
+                                except Exception:
+                                    vurl = jdata.get("providerVideoUrl") or jdata.get("providerCdnUrl")
+                                if vurl:
+                                    db.update_video_url(jid, vurl)
+                                    v["videoUrl"] = vurl
+                                    v["status"] = "success"
+                            elif jst in ("failed", "canceled"):
+                                db.update_video_failed(jid)
+                                v["status"] = "failed"
+                                if v.get("cost"):
+                                    db.adjust_user_balance(user["id"], int(v["cost"]))
+                        except Exception:
+                            pass
+                # Ẩn API key nội bộ trước khi trả về trình duyệt khách hàng
+                v.pop("usedKey", None)
             self.send_json(200, {"success": True, "videos": videos})
             return
 
-        # API: Kiểm tra trạng thái bảo trì hệ thống
+        # API: Kiểm tra trạng thái bảo trì hệ thống (chỉ riêng Kling — Muse 2 vẫn chạy độc lập!)
         if path == "/api/system/status":
+            kling_maint_msg = "Kling (Ảnh Sang Video & Motion Control) đang bảo trì — Muse 2 (Vip) vẫn hoạt động bình thường!"
             try:
                 req = urllib.request.Request(
                     f"{API_BASE}/api/v1/system/status",
@@ -207,6 +882,8 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
                 )
                 with urllib.request.urlopen(req, timeout=8) as res:
                     data = json.loads(res.read().decode("utf-8"))
+                    if isinstance(data, dict) and data.get("maintenance"):
+                        data["maintenanceMessage"] = kling_maint_msg
                     self.send_json(200, {"success": True, "status": data})
             except urllib.error.HTTPError as e:
                 if e.code == 503:
@@ -214,17 +891,17 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
                         "success": True,
                         "status": {
                             "maintenance": True,
-                            "maintenanceMessage": "Hệ thống đang bảo trì để nâng cấp (dự kiến hoàn tất trong khoảng 10 phút). Video đang render vẫn tiếp tục bình thường."
+                            "maintenanceMessage": kling_maint_msg
                         }
                     })
                     return
                 self.send_json(e.code, {"success": False, "error": str(e)})
-            except Exception as e:
+            except Exception:
                 self.send_json(200, {
                     "success": True,
                     "status": {
                         "maintenance": True,
-                        "maintenanceMessage": "Máy chủ AI đang bảo trì định kỳ. Quý khách vui lòng quay lại sau ít phút!"
+                        "maintenanceMessage": kling_maint_msg
                     }
                 })
             return
@@ -268,9 +945,12 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
                         "videoUrl": video_url
                     })
             except urllib.error.HTTPError as e:
-                self.send_json(e.code, {"success": False, "error": e.read().decode("utf-8")})
+                raw_err = e.read().decode("utf-8", errors="replace")
+                print(f"[KLING] HTTP {e.code}: {raw_err[:300]}")
+                self.send_json(e.code, {"success": False, "error": sanitize_customer_error(raw_err)})
             except Exception as e:
-                self.send_json(500, {"success": False, "error": str(e)})
+                print(f"[KLING] Error: {e}")
+                self.send_json(500, {"success": False, "error": sanitize_customer_error(e)})
             return
 
         # API: Tải video MP4 trực tiếp về máy (Đảm bảo điện thoại iPhone/Android tải file MP4 thật, không ra file web)
@@ -304,6 +984,7 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
+        global GROK_RR_INDEX, MUSE_10S_RR_INDEX, AIMU_DOWN_UNTIL
         path = self.path.split("?")[0]
         content_length = int(self.headers.get("Content-Length", 0))
 
@@ -321,6 +1002,500 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_json(400, {"success": False, "error": "Mật khẩu Quản trị Admin không chính xác!"})
             except Exception as e:
                 self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API ADMIN: Thêm hàng loạt API Key Grok vào kho (/api/admin/grok-keys/add)
+        if path == "/api/admin/grok-keys/add":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            body = self.rfile.read(content_length)
+            try:
+                data = json.loads(body.decode("utf-8"))
+                keys_text = data.get("keysText", "") or ""
+                tier = "free_10s" if data.get("tier") == "free_10s" else "paid"
+                raw_keys = [x.strip() for x in re.split(r"[\r\n,;\s]+", keys_text) if x.strip()]
+                added = db.add_grok_keys(raw_keys, tier=tier)
+                summary = db.get_grok_keys_summary()
+                self.send_json(200, {"success": True, "added": added, "tier": tier, **summary})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API ADMIN: Xóa API Key Grok hoặc dọn các key đã dùng (/api/admin/grok-keys/delete)
+        if path == "/api/admin/grok-keys/delete":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            body = self.rfile.read(content_length)
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if data.get("action") == "clear_used":
+                    db.clear_used_grok_keys()
+                elif data.get("id"):
+                    db.delete_grok_key(int(data["id"]))
+                auto_hide_grok_if_empty()
+                summary = db.get_grok_keys_summary()
+                self.send_json(200, {"success": True, **summary})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API ADMIN: Tạo Mã Gift Code mới (/api/admin/gift-codes/create)
+        if path == "/api/admin/gift-codes/create":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            body = self.rfile.read(content_length)
+            try:
+                data = json.loads(body.decode("utf-8"))
+                amount = int(data.get("amount") or 0)
+                max_uses = max(1, int(data.get("maxUses") or 1))
+                quantity = max(1, min(50, int(data.get("quantity") or 1)))
+                custom_code = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("code") or "").strip()).upper()
+                if amount < 100:
+                    self.send_json(400, {"success": False, "error": "Số tiền Gift Code phải từ 100 đ trở lên!"})
+                    return
+
+                codes_to_create = []
+                if custom_code and quantity == 1:
+                    codes_to_create.append(custom_code)
+                else:
+                    prefix = custom_code if custom_code else "XENO"
+                    chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+                    for _ in range(quantity):
+                        suffix = "".join(random.choice(chars) for _ in range(6))
+                        codes_to_create.append(f"{prefix}-{suffix}")
+
+                created = db.create_gift_codes(codes_to_create, amount, max_uses)
+                if not created:
+                    self.send_json(400, {"success": False, "error": "Mã Gift Code đã tồn tại hoặc không hợp lệ!"})
+                    return
+                self.send_json(200, {"success": True, "created": created, "gifts": db.list_gift_codes()})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API ADMIN: Xoá Mã Gift Code (1 mã hoặc nhiều mã cùng lúc) (/api/admin/gift-codes/delete)
+        if path == "/api/admin/gift-codes/delete":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            body = self.rfile.read(content_length)
+            try:
+                data = json.loads(body.decode("utf-8"))
+                ids = data.get("ids")
+                if isinstance(ids, list) and ids:
+                    for gid in ids:
+                        try:
+                            db.delete_gift_code(int(gid))
+                        except Exception:
+                            pass
+                elif data.get("id"):
+                    db.delete_gift_code(int(data["id"]))
+                self.send_json(200, {"success": True, "gifts": db.list_gift_codes()})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API KHÁCH HÀNG: Nhập Mã Gift Code nhận tiền ngay (/api/gift/redeem)
+        if path == "/api/gift/redeem":
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {"success": False, "error": "Vui lòng đăng nhập tài khoản trước khi nhập mã Gift Code!"})
+                return
+            body = self.rfile.read(content_length)
+            try:
+                data = json.loads(body.decode("utf-8"))
+                code = str(data.get("code") or "").strip()
+                with GIFT_LOCK:
+                    ok, msg, amount, new_bal = db.redeem_gift_code(user["id"], user["username"], code)
+                if ok:
+                    self.send_json(200, {"success": True, "message": msg, "amount": amount, "newBalance": new_bal})
+                else:
+                    self.send_json(400, {"success": False, "error": msg})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API ADMIN: Lưu cấu hình giao diện Web & Thông báo (/api/admin/site-config)
+        if path == "/api/admin/site-config":
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            body = self.rfile.read(content_length)
+            try:
+                data = json.loads(body.decode("utf-8"))
+                cfg = db.save_site_config(
+                    default_tab=data.get("defaultTab") if "defaultTab" in data else None,
+                    show_muse=data.get("showMuse") if "showMuse" in data else None,
+                    show_kling=data.get("showKling") if "showKling" in data else None,
+                    announcement_text=data.get("announcementText") if "announcementText" in data else None,
+                    announcement_btn_text=data.get("announcementBtnText") if "announcementBtnText" in data else None,
+                    announcement_btn_tab=data.get("announcementBtnTab") if "announcementBtnTab" in data else None,
+                )
+                self.send_json(200, {"success": True, **cfg})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API ADMIN: Kiểm tra số dư API Key Muse (SangTao.ai) & TỰ ĐỘNG XOÁ key hết/lỗi (< 4 credits)
+        if path in ("/api/admin/grok-keys/check-prune", "/api/admin/muse-keys/check-prune"):
+            if not self.is_admin_authenticated():
+                self.send_json(401, {"success": False, "error": "Yêu cầu quyền Quản trị viên!"})
+                return
+            try:
+                tier = "all"
+                if content_length > 0:
+                    try:
+                        req_body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                        if req_body.get("tier") in ("paid", "free_10s", "all"):
+                            tier = req_body["tier"]
+                    except Exception:
+                        pass
+
+                if tier == "paid":
+                    all_keys = db.get_active_grok_keys()
+                elif tier == "free_10s":
+                    all_keys = db.get_active_muse_10s_keys()
+                else:
+                    all_keys = db.get_active_grok_keys() + db.get_active_muse_10s_keys()
+
+                removed = 0
+                total_credits = 0.0
+
+                def _vn_now_hm():
+                    from datetime import datetime, timezone, timedelta
+                    return datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m %H:%M")
+
+                def check_one(k_row):
+                    kid = k_row["id"]
+                    kval = (k_row.get("api_key") or "").strip()
+                    k_status = k_row.get("status") or "active"
+                    pool_tag = "10s" if k_status == "active_10s" else "Trả phí"
+                    prov = get_muse_provider_name(kval)
+                    try:
+                        cli = get_muse_client(kval)
+                        bal, locked = cli.get_balance_detail()
+                        unit = getattr(cli, "balance_unit", "credits")
+                        total_bal = bal + locked
+                        min_req = 1000.0 if unit == "tokens" else (1.0 if unit in ("đ", "quota") else MUSE_MIN_KEY_CREDITS)
+                        # Chỉ tạm ngưng (không xoá mất!) khi tổng (available + locked) thực sự cạn.
+                        if total_bal < min_req:
+                            bal_fmt = format_muse_balance(total_bal, unit)
+                            db.mark_grok_key_status(kid, "invalid", f"[{prov} · {pool_tag} · {_vn_now_hm()}] Hết số dư ({bal_fmt})")
+                            return ("removed", 0.0, unit)
+                        bal_fmt = format_muse_balance(bal, unit)
+                        lock_note = f" (khoá {format_muse_balance(locked, unit)})" if locked > 0 else ""
+                        db.mark_grok_key_status(kid, k_status, f"[{prov}] Còn {bal_fmt}{lock_note}")
+                        return ("ok", bal if unit == "credits" else 0.0, unit)
+                    except Exception as chk_err:
+                        # Chỉ tạm ngưng sang Lỗi/Hết (KHÔNG xoá mất) khi chắc chắn key sai/bị thu hồi (HTTP 401).
+                        if is_sangtao_key_dead_error(chk_err):
+                            db.mark_grok_key_status(kid, "invalid", f"[{prov} · {pool_tag} · {_vn_now_hm()}] HTTP 401: {str(chk_err)[:90]}")
+                            return ("removed", 0.0, "credits")
+                        return ("skip", 0.0, "credits")
+
+                if all_keys:
+                    with ThreadPoolExecutor(max_workers=10) as ex:
+                        for st, cr, _u in ex.map(check_one, all_keys):
+                            if st == "removed":
+                                removed += 1
+                            else:
+                                total_credits += cr
+
+                auto_hide_grok_if_empty()
+                summary = db.get_grok_keys_summary()
+                self.send_json(200, {
+                    "success": True,
+                    "tier": tier,
+                    "checked": len(all_keys),
+                    "removed": removed,
+                    "totalCredits": round(total_credits, 1),
+                    **summary,
+                })
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API MUSE: Tải ảnh lên SangTao.ai Presign (/api/muse/upload-image)
+        if path == "/api/muse/upload-image":
+            content_type = self.headers.get("Content-Type", "")
+            body = self.rfile.read(content_length)
+            try:
+                m = re.search(r"boundary=([^;\s]+)", content_type)
+                if not m:
+                    raise ValueError("Missing multipart boundary")
+                boundary = m.group(1).strip('"').encode("utf-8")
+                parts = body.split(b"--" + boundary)
+                uploaded_url = None
+                for part in parts:
+                    if b"Content-Disposition" not in part:
+                        continue
+                    part = part.lstrip(b"\r\n")
+                    if b"\r\n\r\n" not in part:
+                        continue
+                    header_bytes, file_bytes = part.split(b"\r\n\r\n", 1)
+                    if file_bytes.endswith(b"\r\n"):
+                        file_bytes = file_bytes[:-2]
+                    header_str = header_bytes.decode("utf-8", errors="ignore")
+                    fn_match = re.search(r'filename="([^"]+)"', header_str)
+                    filename = fn_match.group(1) if fn_match else "image.jpg"
+                    ct_match = re.search(r"Content-Type:\s*([^\r\n]+)", header_str, re.IGNORECASE)
+                    part_ct = ct_match.group(1).strip() if ct_match else "image/jpeg"
+
+                    raw_cands = db.get_active_muse_10s_keys() + db.get_active_grok_keys()
+                    # Ưu tiên presign qua SangTao.ai trước (đã xác nhận hoạt động), rồi mới tới Aimu.site, cuối cùng host dự phòng
+                    candidates = sorted(raw_cands, key=lambda r: 1 if is_aimu_key(r.get("api_key")) else 0)
+                    for k in candidates:
+                        try:
+                            cli = get_muse_client(k["api_key"])
+                            uploaded_url = cli.upload_reference_image(filename, part_ct, file_bytes)
+                            if uploaded_url:
+                                break
+                        except Exception:
+                            # Không tự xoá key khi tải ảnh lỗi -> chỉ thử sang key kế tiếp hoặc host dự phòng
+                            continue
+
+                    if not uploaded_url:
+                        ok, res_url = upload_image_to_public_host(filename, part_ct, file_bytes)
+                        if ok:
+                            uploaded_url = res_url
+                        else:
+                            raise ValueError(res_url)
+                    break
+
+                if not uploaded_url:
+                    raise ValueError("Không nhận được dữ liệu ảnh")
+                self.send_json(200, {"success": True, "url": uploaded_url})
+            except Exception as e:
+                self.send_json(500, {"success": False, "error": str(e)})
+            return
+
+        # API MUSE: Tạo video Muse qua SangTao.ai API v2 (10s=400đ, 20s=800đ, 30s=1200đ, tự xoay & tự xoá key hết credit)
+        if path == "/api/muse/create-video":
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {"success": False, "error": "AUTH_REQUIRED", "message": "Vui lòng đăng nhập hoặc tạo tài khoản trước khi tạo video!"})
+                return
+            body = self.rfile.read(content_length)
+            try:
+                req_data = json.loads(body.decode("utf-8"))
+                prompt = (req_data.get("prompt") or "").strip()
+                raw_urls = req_data.get("imageUrls")
+                if isinstance(raw_urls, list):
+                    image_urls = [str(u).strip() for u in raw_urls if isinstance(u, str) and u.strip()][:20]
+                else:
+                    single_url = (req_data.get("imageUrl") or "").strip()
+                    image_urls = [single_url] if single_url else []
+                aspect_ratio = str(req_data.get("aspectRatio") or "9:16").strip()
+                if aspect_ratio not in ("9:16", "3:4", "1:1", "4:3", "16:9", "21:9"):
+                    aspect_ratio = "9:16"
+                try:
+                    req_dur = int(req_data.get("duration") or 10)
+                except Exception:
+                    req_dur = 10
+                muse_duration = max(MUSE_MIN_DURATION, min(MUSE_MAX_DURATION, req_dur))
+
+                if not image_urls and not prompt:
+                    self.send_json(400, {"success": False, "error": "Vui lòng chọn ảnh hoặc nhập mô tả (Prompt) cho Muse 2 (Vip)!"})
+                    return
+                if not prompt:
+                    prompt = "Chuyển động tự nhiên, mượt mà, điện ảnh sắc nét"
+
+                # Tự động gắn thêm "1080p full HD" vào prompt gửi sang Muse nếu khách chưa nhập (giúp hình nét hơn, không tốn thêm credit)
+                muse_prompt = prompt if re.search(r"\b(1080p|full\s*hd)\b", prompt, re.IGNORECASE) else f"{prompt}, 1080p full HD"
+
+                cost = muse_duration * MUSE_PRICE_PER_SEC
+                min_credits = round(muse_duration * MUSE_CREDIT_PER_SEC, 1)
+                if user["balance"] < cost:
+                    self.send_json(402, {
+                        "success": False,
+                        "error": "INSUFFICIENT_BALANCE",
+                        "message": f"Số dư của bạn không đủ ({user['balance']} đ). Lượt Muse Video {muse_duration}s cần {cost:,} đ. Vui lòng nạp thêm tiền!".replace(",", ".")
+                    })
+                    return
+
+                paid_keys = db.get_active_grok_keys()
+                free_10s_keys = db.get_active_muse_10s_keys()
+
+                # Định tuyến 2 kho API + Ưu tiên Aimu.site trước, tự động dự phòng sang SangTao.ai khi Aimu lỗi:
+                # - Khách chọn 6s–10s: ưu tiên kho API Miễn Phí (chỉ 10s) trước, hết/lỗi mới tự chuyển sang kho Trả Phí
+                # - Khách chọn 11s–30s: CHỈ dùng kho API Trả Phí (không bao giờ đụng vào kho Miễn Phí 10s)
+                # - Trong mỗi kho: luôn ưu tiên Aimu.site trước; nếu Aimu đang lỗi (502/5xx/timeout) -> nhảy thẳng sang SangTao.ai!
+                now_ts = time.time()
+                aimu_is_down = now_ts < AIMU_DOWN_UNTIL
+
+                def _order_pool(pool_keys, rr_idx):
+                    if not pool_keys:
+                        return []
+                    aimu_list = [x for x in pool_keys if is_aimu_key(x.get("api_key"))]
+                    st_list = [x for x in pool_keys if not is_aimu_key(x.get("api_key"))]
+                    if aimu_list:
+                        ai = rr_idx % len(aimu_list)
+                        aimu_list = aimu_list[ai:] + aimu_list[:ai]
+                    if st_list:
+                        si = rr_idx % len(st_list)
+                        st_list = st_list[si:] + st_list[:si]
+                    if aimu_is_down and st_list:
+                        # Aimu đang lỗi tạm -> chạy thẳng SangTao.ai (0s chờ), vẫn giữ Aimu cuối làm dự phòng chót
+                        return st_list + aimu_list
+                    # Bình thường -> ưu tiên Aimu.site trước, lỗi tự động chuyển ngay sang SangTao.ai
+                    return aimu_list + st_list
+
+                with GROK_RR_LOCK:
+                    idx10 = MUSE_10S_RR_INDEX
+                    if free_10s_keys:
+                        MUSE_10S_RR_INDEX += 1
+                    idx_paid = GROK_RR_INDEX
+                    if paid_keys:
+                        GROK_RR_INDEX += 1
+                rot_free_10s = _order_pool(free_10s_keys, idx10)
+                rot_paid = _order_pool(paid_keys, idx_paid)
+
+                if muse_duration <= 10:
+                    candidates = rot_free_10s + rot_paid
+                    if not candidates:
+                        auto_hide_grok_if_empty()
+                        self.send_json(503, {
+                            "success": False,
+                            "error": "Máy chủ Muse 2 (Vip) đang tạm bảo trì. Quý khách vui lòng thử lại sau ít phút!"
+                        })
+                        return
+                else:
+                    candidates = rot_paid
+                    if not candidates:
+                        if not free_10s_keys:
+                            auto_hide_grok_if_empty()
+                            self.send_json(503, {
+                                "success": False,
+                                "error": "Máy chủ Muse 2 (Vip) đang tạm bảo trì. Quý khách vui lòng thử lại sau ít phút!"
+                            })
+                        else:
+                            self.send_json(503, {
+                                "success": False,
+                                "error": "Gói trên 10 giây đang tạm bảo trì. Quý khách vui lòng chọn từ 6s–10s hoặc thử lại sau ít phút!"
+                            })
+                        return
+
+                new_balance = db.adjust_user_balance(user["id"], -cost)
+
+                last_err = "Hệ thống AI đang bận hoặc bảo trì tạm thời. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"
+                aimu_failed_this_req = False
+                for k in candidates:
+                    k_status = k.get("status") or "active"
+                    pool_tag = "10s" if k_status == "active_10s" else "Trả phí"
+                    prov = get_muse_provider_name(k["api_key"])
+                    is_aimu = is_aimu_key(k["api_key"])
+                    if aimu_failed_this_req and is_aimu:
+                        # Đã biết Aimu đang sập/lỗi trong chính lượt này -> bỏ qua các key Aimu còn lại, chuyển ngay sang SangTao.ai!
+                        continue
+                    unit = "credits"
+                    try:
+                        cli = get_muse_client(k["api_key"])
+                        bal, locked = cli.get_balance_detail()
+                        unit = getattr(cli, "balance_unit", "credits")
+                        min_need = 1000.0 if unit == "tokens" else (1.0 if unit in ("đ", "quota") else min_credits)
+                        min_key_keep = 1000.0 if unit == "tokens" else (1.0 if unit in ("đ", "quota") else MUSE_MIN_KEY_CREDITS)
+                        if bal < min_need:
+                            bal_fmt = format_muse_balance(bal, unit)
+                            if (bal + locked) < min_key_keep:
+                                from datetime import datetime, timezone, timedelta
+                                ts = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m %H:%M")
+                                db.mark_grok_key_status(k["id"], "invalid", f"[{prov} · {pool_tag} · {ts}] Hết số dư ({bal_fmt})")
+                            else:
+                                lock_note = f" (đang giữ {format_muse_balance(locked, unit)})" if locked > 0 else ""
+                                db.mark_grok_key_status(k["id"], k_status, f"[{prov}] Còn {bal_fmt}{lock_note}")
+                            print(f"[MUSE] Skip key #{k['id']} ({prov}): bal={bal_fmt} < min_need={min_need}")
+                            last_err = "Máy chủ Muse 2 (Vip) đang tạm hết suất xử lý. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"
+                            continue
+
+                        gen_res = cli.generate_muse_video(
+                            prompt=muse_prompt,
+                            duration=muse_duration,
+                            aspect_ratio=aspect_ratio,
+                            reference_images=image_urls if image_urls else None,
+                        )
+                        job_id = str(gen_res.get("jobId") or gen_res.get("job_id") or "").strip()
+                        if not job_id:
+                            raise RuntimeError(f"Không nhận được mã tác vụ từ {prov}: {gen_res}")
+
+                        if unit == "credits":
+                            est_left = max(0.0, round(bal - min_credits, 1))
+                            db.mark_grok_key_status(k["id"], k_status, f"[{prov}] Còn ~{format_muse_balance(est_left, unit)}")
+                        else:
+                            db.mark_grok_key_status(k["id"], k_status, f"[{prov}] Còn {format_muse_balance(bal, unit)}")
+
+                        if is_aimu:
+                            save_muse_retry_ctx(job_id, muse_prompt, muse_duration, aspect_ratio, image_urls)
+
+                        db.add_muse_video(user["id"], job_id, f"[Muse {muse_duration}s] {prompt}", cost, k["api_key"])
+                        self.send_json(200, {
+                            "success": True,
+                            "callId": job_id,
+                            "remainingBalance": new_balance,
+                        })
+                        return
+                    except Exception as api_err:
+                        err_s = str(api_err)
+                        low = err_s.lower()
+                        print(f"[MUSE] Error on key #{k['id']} ({prov}): {err_s[:300]}")
+                        if is_sangtao_key_dead_error(err_s):
+                            # Xác minh lại qua get_balance_detail() trước khi tạm ngưng (TUYỆT ĐỐI không xoá mất!)
+                            try:
+                                cli.get_balance_detail()
+                                last_err = "Hệ thống AI đang bận hoặc lỗi tạm thời. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"
+                                continue
+                            except Exception as verify_err:
+                                if is_sangtao_key_dead_error(verify_err):
+                                    from datetime import datetime, timezone, timedelta
+                                    ts = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m %H:%M")
+                                    db.mark_grok_key_status(k["id"], "invalid", f"[{prov} · {pool_tag} · {ts}] HTTP 401: {err_s[:90]}")
+                                last_err = "Máy chủ Muse 2 (Vip) đang tạm bảo trì. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"
+                                continue
+                        if any(w in low for w in ("insufficient", "credit", "balance", "402")):
+                            # Kiểm tra lại số dư thật (bao gồm lockedCredit) — chỉ tạm ngưng (KHÔNG xoá mất) khi thực sự cạn!
+                            try:
+                                real_bal, real_locked = cli.get_balance_detail()
+                                real_unit = getattr(cli, "balance_unit", unit)
+                                real_min = 1000.0 if real_unit == "tokens" else (1.0 if real_unit in ("đ", "quota") else MUSE_MIN_KEY_CREDITS)
+                                bal_fmt = format_muse_balance(real_bal, real_unit)
+                                if (real_bal + real_locked) < real_min:
+                                    from datetime import datetime, timezone, timedelta
+                                    ts = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m %H:%M")
+                                    db.mark_grok_key_status(k["id"], "invalid", f"[{prov} · {pool_tag} · {ts}] Hết số dư ({bal_fmt})")
+                                else:
+                                    lock_note = f" (đang giữ {format_muse_balance(real_locked, real_unit)})" if real_locked > 0 else ""
+                                    db.mark_grok_key_status(k["id"], k_status, f"[{prov}] Còn {bal_fmt}{lock_note}")
+                            except Exception:
+                                pass
+                            last_err = "Máy chủ Muse 2 (Vip) đang tạm hết suất xử lý. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"
+                            continue
+                        if any(w in low for w in ("agent_queue_full", "429", "quota", "timeout", "500", "502", "503", "504", "403", "bad gateway", "lỗi kết nối", "không hợp lệ", "eof", "ssl", "reset", "timed out")):
+                            if is_aimu:
+                                # Aimu đang sập/lỗi -> đánh dấu nghỉ 2 phút & nhảy thẳng sang SangTao.ai!
+                                AIMU_DOWN_UNTIL = time.time() + AIMU_COOLDOWN_SEC
+                                aimu_failed_this_req = True
+                                print(f"[MUSE] Aimu circuit breaker OPEN for {AIMU_COOLDOWN_SEC}s -> failing over to SangTao.ai")
+                            last_err = "Hệ thống AI đang quá tải hoặc bảo trì tạm thời. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"
+                            continue
+                        if is_aimu:
+                            # Mọi lỗi khác từ Aimu (kể cả lỗi prompt/400) -> không dừng giữa chừng, thử ngay sang SangTao.ai!
+                            aimu_failed_this_req = True
+                            last_err = "Hệ thống AI đang quá tải hoặc bảo trì tạm thời. Số dư của bạn đã được hoàn lại, vui lòng thử lại sau ít phút!"
+                            continue
+                        last_err = sanitize_customer_error(
+                            err_s,
+                            fallback="Yêu cầu tạo video tạm thời không xử lý được. Số dư của bạn đã được hoàn lại, vui lòng kiểm tra lại ảnh/mô tả hoặc thử lại sau!",
+                        )
+                        break
+
+                auto_hide_grok_if_empty()
+                db.adjust_user_balance(user["id"], cost)
+                self.send_json(500, {"success": False, "error": sanitize_customer_error(last_err)})
+            except Exception as e:
+                print(f"[MUSE] Unhandled create-video error: {e}")
+                self.send_json(500, {"success": False, "error": sanitize_customer_error(e)})
             return
 
         # API ADMIN: Nạp / Cộng / Trừ tiền khách hàng (/api/admin/users/adjust-balance)
@@ -432,6 +1607,12 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
 
         # API: TẠO VIDEO (CÓ KIỂM TRA & TRỪ TIỀN KHÁCH HÀNG)
         if path == "/api/create-video":
+            if not db.get_site_config().get("showKling", True):
+                self.send_json(503, {
+                    "success": False,
+                    "error": "Hệ thống Kling (Ảnh Sang Video & Motion Control) đang bảo trì. Quý khách vui lòng dùng tab Muse 2 (Vip)!"
+                })
+                return
             user = self.get_authenticated_user()
             if not user:
                 self.send_json(401, {"success": False, "error": "AUTH_REQUIRED", "message": "Vui lòng đăng nhập hoặc tạo tài khoản trước khi tạo video!"})
@@ -539,9 +1720,12 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
                     raise api_err
 
             except urllib.error.HTTPError as e:
-                self.send_json(e.code, {"success": False, "error": e.read().decode("utf-8")})
+                raw_err = e.read().decode("utf-8", errors="replace")
+                print(f"[KLING] HTTP {e.code}: {raw_err[:300]}")
+                self.send_json(e.code, {"success": False, "error": sanitize_customer_error(raw_err)})
             except Exception as e:
-                self.send_json(500, {"success": False, "error": str(e)})
+                print(f"[KLING] Error: {e}")
+                self.send_json(500, {"success": False, "error": sanitize_customer_error(e)})
             return
 
         # API: Bước 1 Upload thẳng từ trình duyệt lên Cloudflare R2 (không tốn băng thông Render)
@@ -625,7 +1809,6 @@ class KlingHandler(http.server.SimpleHTTPRequestHandler):
             content_type = self.headers.get("Content-Type", "")
             body = self.rfile.read(content_length)
             try:
-                import re
                 m = re.search(r"boundary=([^;\s]+)", content_type)
                 if not m:
                     raise ValueError("Missing multipart boundary")
@@ -746,7 +1929,7 @@ class MultiThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServe
 def run():
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     with MultiThreadedHTTPServer(("", PORT), KlingHandler) as httpd:
-        print(f"🚀 KLING STUDIO PRO (MULTI-THREADED) DANG CHAY TAI:")
+        print(f"🚀 XENOECOM KLING AI WEB SERVER (MULTI-THREADED) DANG CHAY TAI:")
         print(f"👉 http://localhost:{PORT}")
         try:
             httpd.serve_forever()
