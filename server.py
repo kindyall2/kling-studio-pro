@@ -555,6 +555,8 @@ def auto_hide_grok_if_empty():
     try:
         if not db.get_active_grok_keys() and not db.get_active_muse_10s_keys():
             cfg = db.get_site_config()
+            has_paid = bool(db.get_active_grok_keys())
+            cfg["museMaxDuration"] = 30 if has_paid else 10
             if cfg.get("showMuse", True):
                 new_tab = "image" if cfg.get("defaultTab") == "muse" else cfg.get("defaultTab", "image")
                 db.save_site_config(default_tab=new_tab, show_muse=False)
