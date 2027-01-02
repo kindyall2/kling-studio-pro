@@ -1345,7 +1345,7 @@
       grid.innerHTML = videos.map(v => `
         <div class="glass-card rounded-xl p-2.5 border border-gray-800 space-y-1.5">
           <div class="aspect-[16/9] bg-black rounded-lg overflow-hidden">
-            <video src="${v.videoUrl}" controls playsinline class="w-full h-full object-contain"></video>
+            <video src="${v.videoUrl}" controls playsinline preload="metadata" class="w-full h-full object-contain"></video>
           </div>
           <div class="flex items-center justify-between text-[11px]">
             <span class="text-blue-400 font-bold truncate">@${v.username}</span>
